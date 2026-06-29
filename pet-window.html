@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>肉肉</title>
+<style>
+  html,body{
+    margin:0; padding:0; width:100%; height:100%;
+    background:transparent; overflow:hidden;
+    -webkit-user-select:none; user-select:none;
+  }
+  body{ cursor:grab; }
+  body.dragging{ cursor:grabbing; }
+  #stage{
+    width:100%; height:100%;
+    display:flex; align-items:flex-end; justify-content:center;
+    padding-bottom:6px; box-sizing:border-box;
+  }
+  #pet{
+    image-rendering:pixelated; image-rendering:crisp-edges;
+    width:78px; height:84px;
+    cursor:grab;
+    filter:drop-shadow(0 3px 4px rgba(0,0,0,.35));
+    transition:transform .1s ease;
+  }
+  #pet:active{cursor:grabbing; transform:scale(.97)}
+  #bubble{
+    position:absolute; top:8px; left:50%; transform:translateX(-50%) scale(.8);
+    background:rgba(255,255,255,.95); color:#3a1d6e; font-family:"PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:12px; font-weight:600; padding:6px 12px; border-radius:14px;
+    box-shadow:0 4px 12px rgba(0,0,0,.25); white-space:nowrap;
+    opacity:0; pointer-events:none; transition:.2s;
+  }
+  #bubble.show{opacity:1; transform:translateX(-50%) scale(1)}
+  #bubble:after{
+    content:''; position:absolute; bottom:-6px; left:50%; transform:translateX(-50%);
+    border-left:6px solid transparent; border-right:6px solid transparent;
+    border-top:6px solid rgba(255,255,255,.95);
+  }
+</style>
+</head>
+<body>
+  <div id="bubble"></div>
+  <div id="stage">
+    <canvas id="pet" width="192" height="208"></canvas>
+  </div>
+
+<script>
+/* =========================================================================
+   肉肉 · 桌面宠物 —— 自主行为引擎 (autonomous behavior engine)
+   参考 Shimeji / Clawd 等成熟桌面宠物的触发逻辑：
+   - 有限状态机 + 加权随机自主选择动作（类似 Shimeji actions.xml 的 frequency）
+   - 体力 / 心情模型驱动动作倾向（活力高爱跑跳，体力低想休息）
+   - 长时间无互动 → 犯困 → 休息；鼠标靠近 → 惊醒
+   - 自主在屏幕底部散步，碰到屏幕边缘自动掉头
+   - 被拖起来 → 挣扎；松手在半空 → 重力下落并落地弹一下
+   - 单击 → 撒娇挥手；连击 → 兴奋跳跃；时间（深夜）影响行为
+   ========================================================================= */
+
+const STATES = {
+  'idle':          { row:0, frames:8, fps:6 },
+  'running-right': { row:1, frames:7, fps:8 },
+  'running-left':  { row:2, frames:7, fps:8 },
+  'waving':        { row:3, frames:4, fps:6 },
+  'jumping':       { row:4, frames:5, fps:7 },
+  'failed':        { row:5, frames:7, fps:5 },
+  'waiting':       { row:6, frames:5, fps:5 },
+  'running':       { row:7, frames:5, fps:7 },
+  'review':        { row:8, frames:5, fps:6 },
+  'sleeping':      { row:9, frames:8, fps:4 }
+};
+const CELL_W=192, CELL_H=208;
+const canvas=document.getElementById('pet');
+const ctx=canvas.getContext('2d');
+ctx.imageSmoothingEnabled=false;
+const sheet=new Image();
+sheet.src='run/spritesheet.png';
+
+/* ---------- 行为定义 ----------
+   kind: 'stationary'(原地动作) | 'move'(横向走动，会真正移动窗口)
+   base: 基础权重(类似 Shimeji frequency)
+   dur : 持续时长区间 ms
+   energy: 该动作结束后对体力的影响(+恢复 / -消耗)
+   line: 该动作可能冒出的台词                                            */
+const BEHAVIORS = [
+  { id:'idle',  anim:'idle',          kind:'stationary', dur:[5000,9000], base:34, energy:+6,  line:null },
+  { id:'sit',   anim:'waiting',       kind:'stationary', dur:[5600,9600], base:22, energy:+11, line:'歇会儿~' },
+  { id:'walkR', anim:'running-right', kind:'move', dir:+1, dur:[1800,3400], base:10, energy:-8, line:null },
+  { id:'walkL', anim:'running-left',  kind:'move', dir:-1, dur:[1800,3400], base:10, energy:-8, line:null },
+  { id:'work',  anim:'running',       kind:'stationary', dur:[3000,4600], base:7,  energy:-4,  line:'努力工作中💼' },
+  { id:'review',anim:'review',        kind:'stationary', dur:[3200,5000], base:7,  energy:-4,  line:'审阅中🔍' },
+  { id:'wave',  anim:'waving',        kind:'stationary', dur:[1500,2300], base:5,  energy:-2,  line:'嗨~' },
+  { id:'hop',   anim:'jumping',       kind:'stationary', dur:[1400,2100], base:4,  energy:-10, line:'蹦跶蹦跶!' },
+  { id:'tired', anim:'failed',        kind:'stationary', dur:[2600,3800], base:3,  energy:+5,  line:'好累呀…' }
+];
+const BEH = (id)=>BEHAVIORS.find(b=>b.id===id);
+const REST_IDS = ['idle','sit','tired'];
+const ACTIVE_IDS = ['walkR','walkL','hop'];
+
+/* ---------- 触发阈值 ---------- */
+const DROWSY_MS = 40000;   // 无互动 40s 开始犯困、偏向安静
+const SLEEP_MS  = 90000;   // 无互动 90s 趴下睡觉，直到被打扰才醒
+const WALK_SPEED = 34;     // 散步速度 px/秒（放慢一点更自然）
+const GRAVITY = 2000;      // 重力加速度 px/s^2
+
+/* ---------- 运行时状态 ---------- */
+let cur='idle', frame=0, lastT=0, lastFrameT=0;
+let engineOn=true;
+let curBeh=null, behEndAt=0;
+let energy=75;                 // 0~100 体力/活力
+let lastInteract=Date.now();
+let pinNext=null;              // 菜单/互动指定的下一个动作
+let dragging=false;
+let falling=false;
+let asleep=false;             // 是否正在睡觉（长时间无互动触发）
+
+/* ---------- 屏幕 / 窗口几何（来自主进程） ---------- */
+let winX=0, winY=0, minX=0, maxX=0, groundY=0, geomReady=false;
+async function syncGeom(){
+  if(!window.petAPI || !window.petAPI.getBounds) return;
+  const b = await window.petAPI.getBounds();
+  if(!b) return;
+  winX=b.x; winY=b.y;
+  minX=b.areaX;
+  maxX=b.areaX + b.areaW - b.winW;
+  groundY=b.areaY + b.areaH - b.winH - 6;
+  geomReady=true;
+}
+
+/* ---------- 渲染 ---------- */
+function draw(){
+  ctx.clearRect(0,0,CELL_W,CELL_H);
+  const s=STATES[cur];
+  ctx.drawImage(sheet, frame*CELL_W, s.row*CELL_H, CELL_W, CELL_H, 0,0,CELL_W,CELL_H);
+}
+function setAnim(name){ if(STATES[name]){ cur=name; frame=0; draw(); } }
+function bubble(msg){
+  const el=document.getElementById('bubble');
+  el.textContent=msg; el.classList.add('show');
+  clearTimeout(el._t); el._t=setTimeout(()=>el.classList.remove('show'),1700);
+}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+/* ---------- 加权随机选择下一个行为 ---------- */
+function pickBehavior(){
+  const now=Date.now();
+  const idleMs=now-lastInteract;
+  const drowsy=idleMs>DROWSY_MS;
+  const hr=new Date().getHours();
+  const night=(hr>=23||hr<6);
+  const weights=BEHAVIORS.map(b=>{
+    let w=b.base;
+    // 体力倾向：低体力想休息，高体力爱动
+    if(energy<30){ if(REST_IDS.includes(b.id)) w*=2.4; if(ACTIVE_IDS.includes(b.id)||b.id==='work'||b.id==='review') w*=0.4; }
+    else if(energy>72){ if(ACTIVE_IDS.includes(b.id)) w*=1.9; if(b.id==='tired') w*=0.3; }
+    // 犯困倾向：偏向坐下/待机
+    if(drowsy){ if(['sit','idle'].includes(b.id)) w*=2.6; if(ACTIVE_IDS.includes(b.id)||b.id==='wave') w*=0.3; }
+    // 深夜更安静
+    if(night){ if(REST_IDS.includes(b.id)) w*=1.6; if(ACTIVE_IDS.includes(b.id)) w*=0.5; }
+    // 避免同一个动作连着重复（待机除外）
+    if(curBeh && b.id===curBeh.id && b.id!=='idle') w*=0.25;
+    // 别一头撞墙：已到边缘就别再往同方向走
+    if(b.kind==='move' && geomReady){
+      if(b.dir>0 && winX>=maxX-1) w*=0.04;
+      if(b.dir<0 && winX<=minX+1) w*=0.04;
+    }
+    return Math.max(w,0.001);
+  });
+  const total=weights.reduce((a,c)=>a+c,0);
+  let r=Math.random()*total;
+  for(let i=0;i<BEHAVIORS.length;i++){ r-=weights[i]; if(r<=0) return BEHAVIORS[i]; }
+  return BEH('idle');
+}
+
+function startBehavior(beh){
+  curBeh=beh;
+  const [a,b]=beh.dur;
+  behEndAt=Date.now()+a+Math.random()*(b-a);
+  setAnim(beh.anim);
+  if(beh.kind==='move') syncGeom();          // 走动前刷新几何（可能刚被拖过）
+  if(beh.line && Math.random()<0.45) bubble(beh.line);
+}
+function nextBehavior(){
+  if(curBeh && typeof curBeh.energy==='number') energy=clamp(energy+curBeh.energy,0,100);
+  if(pinNext){ const b=pinNext; pinNext=null; startBehavior(b); return; }
+  // 每做完一个“活跃/特殊”动作，先安静地待机歇一会儿再继续，
+  // 避免动作一个接一个、看起来一直停不下来。
+  if(curBeh && !REST_IDS.includes(curBeh.id)){
+    startBehavior(Math.random()<0.5 ? BEH('idle') : BEH('sit'));
+    return;
+  }
+  startBehavior(pickBehavior());
+}
+function flipWalk(){
+  curBeh = (curBeh.dir>0) ? BEH('walkL') : BEH('walkR');
+  setAnim(curBeh.anim);
+}
+
+/* ---------- 主循环：动画推进 + 走动 + 调度 ---------- */
+function loop(t){
+  requestAnimationFrame(loop);
+  const dt=lastFrameT?Math.min((t-lastFrameT)/1000,0.05):0; lastFrameT=t;
+
+  // 逐帧动画
+  const fps=STATES[cur].fps||6;
+  if(t-lastT>=1000/fps){ lastT=t; frame=(frame+1)%STATES[cur].frames; draw(); }
+
+  if(dragging||falling) return;
+
+  // 很久没人理 → 趴下睡觉，并一直睡到被打扰
+  if(engineOn && !asleep && (Date.now()-lastInteract>=SLEEP_MS)){ enterSleep(); }
+  if(asleep) return;            // 睡着时不走动、不切换动作
+
+  // 横向走动（真正移动窗口）
+  if(engineOn && curBeh && curBeh.kind==='move' && geomReady){
+    let nx=winX+curBeh.dir*WALK_SPEED*dt;
+    if(nx<=minX){ nx=minX; flipWalk(); }
+    else if(nx>=maxX){ nx=maxX; flipWalk(); }
+    const dx=nx-winX;
+    if(Math.abs(dx)>=0.5 && window.petAPI){ window.petAPI.moveBy(Math.round(dx),0); winX=nx; }
+  }
+
+  // 行为调度
+  if(engineOn && Date.now()>=behEndAt) nextBehavior();
+}
+
+/* ---------- 睡觉 / 醒来 ---------- */
+function enterSleep(){
+  asleep=true;
+  curBeh={ id:'sleep', anim:'sleeping', kind:'stationary', energy:0 };
+  behEndAt=Infinity;            // 一直睡，直到被打扰才醒
+  setAnim('sleeping');
+  bubble('呼…睡着啦💤');
+}
+function wakeUp(){
+  asleep=false;
+  energy=clamp(energy+12,0,100);   // 睡一觉回点体力
+  pinNext=BEH('idle');
+  behEndAt=Date.now();
+  bubble('呼啊~醒了');
+}
+
+/* ---------- 用户活跃度（唤醒） ---------- */
+function registerActive(){
+  lastInteract=Date.now();
+  if(asleep && engineOn){ wakeUp(); }    // 睡着时被打扰 → 醒来
+}
+
+/* ---------- 拖拽 + 掉落（重力） ---------- */
+let lastX=0,lastY=0,startX=0,startY=0,moved=false;
+window.addEventListener('mousedown',(e)=>{
+  if(e.button!==0) return;
+  registerActive();
+  dragging=true; moved=false;
+  lastX=startX=e.screenX; lastY=startY=e.screenY;
+  document.body.classList.add('dragging');
+  setAnim('jumping');                    // 被拎起来：挣扎/悬空姿势
+});
+window.addEventListener('mousemove',(e)=>{
+  if(!dragging){ return; }
+  const dx=e.screenX-lastX, dy=e.screenY-lastY;
+  if(dx||dy){
+    if(Math.hypot(e.screenX-startX,e.screenY-startY)>4) moved=true;
+    window.petAPI && window.petAPI.moveBy(dx,dy);
+    winX+=dx; winY+=dy;
+    lastX=e.screenX; lastY=e.screenY;
+  }
+});
+window.addEventListener('mouseup',(e)=>{
+  if(!dragging) return;
+  dragging=false; document.body.classList.remove('dragging');
+  if(moved){ dropAndFall(); }            // 拖动后松手 → 掉落
+  else { onClick(); }                    // 没移动 → 视为点击
+});
+
+async function dropAndFall(){
+  await syncGeom();
+  if(winY>=groundY-2){ resumeAfter(120); return; }  // 已在地面
+  falling=true; setAnim('jumping');
+  let vy=0, last=performance.now();
+  function step(now){
+    const dt=Math.min((now-last)/1000,0.05); last=now;
+    vy+=GRAVITY*dt;
+    let ny=winY+vy*dt;
+    if(ny>=groundY){
+      const dy=Math.round(groundY-winY);
+      if(window.petAPI) window.petAPI.moveBy(0,dy);
+      winY=groundY; falling=false;
+      land();
+      return;
+    }
+    const dy=Math.round(ny-winY);
+    if(window.petAPI) window.petAPI.moveBy(0,dy);
+    winY=ny;
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+}
+function land(){
+  setAnim('jumping'); bubble('哇!');
+  pinNext=BEH('idle'); behEndAt=Date.now()+500;
+}
+function resumeAfter(ms){ pinNext=BEH('idle'); behEndAt=Date.now()+ms; }
+
+/* ---------- 点击互动 ---------- */
+let clickCount=0, clickTimer=null;
+function onClick(){
+  registerActive();
+  clickCount++;
+  clearTimeout(clickTimer);
+  clickTimer=setTimeout(()=>{
+    if(clickCount>=2){ energy=clamp(energy+8,0,100); pinNext=BEH('hop'); bubble('好开心!'); }
+    else { pinNext=BEH('wave'); bubble('摸摸我嘛~'); }
+    behEndAt=Date.now();   // 立即切换到互动动作
+    clickCount=0;
+  },250);
+}
+
+/* 鼠标移到宠物身上也算互动（用于唤醒） */
+window.addEventListener('mousemove',()=>{ if(!dragging) registerActive(); });
+window.addEventListener('contextmenu',(e)=>{ e.preventDefault(); window.petAPI && window.petAPI.showMenu(); });
+
+/* ---------- 来自托盘 / 菜单的指令 ---------- */
+if(window.petAPI){
+  // 菜单手动切换动作：临时播放该动作，随后自动恢复自主行为
+  window.petAPI.onSetState((name)=>{
+    registerActive();
+    const b=BEHAVIORS.find(x=>x.anim===name) || {id:'_m',anim:name,kind:'stationary',dur:[3600,3600],energy:0};
+    startBehavior(b);
+  });
+  window.petAPI.onRandom(()=>{ registerActive(); pinNext=pickBehavior(); behEndAt=Date.now(); });
+  // 自动行为开关
+  window.petAPI.onToggleAuto((on)=>{
+    engineOn=!!on;
+    if(engineOn){ nextBehavior(); }
+    else { curBeh=BEH('idle'); setAnim('idle'); bubble('暂停啦'); }
+  });
+}
+
+/* ---------- 启动 ---------- */
+sheet.onload=async ()=>{
+  await syncGeom();
+  startBehavior(BEH('idle'));
+  requestAnimationFrame(loop);
+};
+</script>
+</body>
+</html>
